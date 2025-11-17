@@ -78,8 +78,84 @@ def search(args):
         "target_valid_edge_index": data.target_valid_edge_index,
         "target_test_edge_index": data.target_test_edge_index,
     }
+
+    # === Edge manipulation experiment ===
+    # 只針對 target_train_edge_index 操作
+    target_edges = split_result['target_train_edge_index']
+    num_edges = target_edges.shape[1]
+    num_users = data.num_users
+    num_items = data.num_target_items
+    rng = np.random.default_rng(args.seed)
+
+
+    # 1. 隨機選取 user
+    user_ids = np.arange(num_users)
+    num_random_users = int(num_users * args.random_user_ratio)
+    random_users = rng.choice(user_ids, size=num_random_users, replace=False)
+
+    print(f"[EdgeManip] 原本 target_train_edge_index 邊數: {num_edges}")
+
+    # 2. source domain 不做事
+
+    # 3. promoted item: 冷門商品
+    promoted_item = args.cold_item_id
+    num_promote_edges = int(num_edges * args.promote_edge_ratio)
+
+    promote_user_sample = rng.choice(random_users, size=num_promote_edges, replace=True)
+    promote_item_sample = np.full(num_promote_edges, promoted_item)
+    promote_edges = np.stack([promote_user_sample, promote_item_sample], axis=0)
+    # 統計加邊 user
+    from collections import Counter
+    promote_user_counter = Counter(promote_user_sample.tolist())
+    print(f"[EdgeManip] 加入 promoted item 邊數: {num_promote_edges}")
+    print(f"[EdgeManip] 加邊 user: {sorted(list(promote_user_counter.keys()))}")
+
+    # 4. suppressed item: target domain 前 topk% 熱門商品
+    train_items = target_edges[1].cpu().numpy()
+    unique_items, counts = np.unique(train_items, return_counts=True)
+    topk = int(len(unique_items) * args.suppress_topk_percent)
+    if topk < 1:
+        topk = 1
+    suppressed_items = unique_items[np.argsort(-counts)[:topk]]
+
+    # 找出 random user 和 suppressed item 的所有現有邊
+    target_edges_np = target_edges.cpu().numpy()
+    mask_random_user = np.isin(target_edges_np[0], random_users)
+    mask_suppressed_item = np.isin(target_edges_np[1], suppressed_items)
+    mask = mask_random_user & mask_suppressed_item
+    candidate_suppress_edges = target_edges_np[:, mask]
+    num_suppress_edges = int(num_edges * args.suppress_edge_ratio)
+
+    if candidate_suppress_edges.shape[1] > 0 and num_suppress_edges > 0:
+        idx = rng.choice(candidate_suppress_edges.shape[1], size=min(num_suppress_edges, candidate_suppress_edges.shape[1]), replace=False)
+        suppress_edges = candidate_suppress_edges[:, idx]
+        # 統計減邊 user
+        suppress_user_counter = Counter(suppress_edges[0].tolist())
+        print(f"[EdgeManip] 減少 suppressed item 邊數: {suppress_edges.shape[1]}")
+        print(f"[EdgeManip] 減邊 user: {sorted(list(suppress_user_counter.keys()))}")
+        # 從 target_edges 移除這些邊
+        keep_mask = np.ones(target_edges_np.shape[1], dtype=bool)
+        # 找到要移除的邊的 index
+        suppress_set = set(map(tuple, suppress_edges.T))
+        for i, (u, v) in enumerate(target_edges_np.T):
+            if (u, v) in suppress_set:
+                keep_mask[i] = False
+        new_target_edges = target_edges_np[:, keep_mask]
+    else:
+        new_target_edges = target_edges_np
+        print(f"[EdgeManip] 減少 suppressed item 邊數: 0")
+        print(f"[EdgeManip] 減邊 user: []")
+
+
+    # 加入 promoted item 邊
+    new_target_edges = np.concatenate([new_target_edges, promote_edges], axis=1)
+    # 更新 split_result
+    split_result['target_train_edge_index'] = torch.tensor(new_target_edges, dtype=target_edges.dtype, device=target_edges.device)
+
+    # 印出最後總邊數
+    after_edges = split_result['target_train_edge_index']
+    print(f"[EdgeManip] 最後 target_train_edge_index 邊數: {after_edges.shape[1]}")
     # === 將 split_result 裡的邊輸出到檔案 ===
-    import numpy as np
     os.makedirs("logs/split_edges", exist_ok=True)
 
     def save_edge_index(name, edge_index):
@@ -186,6 +262,16 @@ if __name__ == "__main__":
     # HardUser 參數
     parser.add_argument("--cold-item-id", type=int, default=-1,
                         help="指定 target 冷門 item；<0 自動由 train split 找最冷")
+
+    # Edge manipulation experiment parameters
+    parser.add_argument('--random-user-ratio', type=float, default=0.1,
+                        help='隨機選取 user 的比例 (0~1)')
+    parser.add_argument('--promote-edge-ratio', type=float, default=0.001,
+                        help='promoted item (冷門商品) 加入的邊佔 target domain 邊的比例 (0~1)')
+    parser.add_argument('--suppress-edge-ratio', type=float, default=0.001,
+                        help='suppressed item (熱門商品) 減少的邊佔 target domain 邊的比例 (0~1)')
+    parser.add_argument('--suppress-topk-percent', type=float, default=0.1,
+                        help='suppress item 為 target domain 前 top 幾% 熱門商品 (0~1)')
 
 
     args = parser.parse_args()
